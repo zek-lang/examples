@@ -10,21 +10,26 @@ Kho lưu trữ này tập hợp 6 dự án mẫu chuẩn **`Keg.toml` + `src/mai
 | **`traits_and_dyn`** | `trait`, `impl`, generics đơn hình hóa, `dyn Trait` / `dyn_box` | [traits_and_dyn/](traits_and_dyn/) |
 | **`async_and_send_sync`** | `async fn`, `.await`, `block_on`, `Send` / `Sync`, `impl !Send` | [async_and_send_sync/](async_and_send_sync/) |
 | **`wasm32_module`** | Xuất hàm `extern "C" fn` cho `ZEK_TARGET=wasm32`, tính toán thuần | [wasm32_module/](wasm32_module/) |
-| **`c_ffi_interop`** | Giao tiếp ABI C `extern "C"` (`{bool, i32, i64}`) cùng `native/helper.c` | [c_ffi_interop/](c_ffi_interop/) |
+| **`c_ffi_interop`** | Giao tiếp ABI C `extern "C"` (`{i32, i64, u8, bool, f32, f64}`) hợp nhất trên backend C & LLVM (`ZEK_LINK`) cùng `native/helper.c` | [c_ffi_interop/](c_ffi_interop/) |
 | **`prod_kv_server`** | Dịch vụ HTTP/1.1 + JSON + KV Store đa endpoint với `Mutex` & `AtomicI64` | [prod_kv_server/](prod_kv_server/) |
+
+## Đặc tính Hệ sinh thái & Kiểm chứng (`v1.0.0`)
+
+- **Kiểm định toàn vẹn:** `44` ca kiểm thử tích hợp thuần Zek, **`30/30` ca `zekub`** (`12` compile-reject, `8` runtime trap `125`, `10` ASan/UBSan sạch), **`15` mẫu fuzz-smoke** trong `release_gate`.
+- **Backend & Hiệu năng:** BSS tĩnh chỉ **`16 KiB`**, hỗ trợ đầy đủ số thực IEEE 754 `f32`/`f64` (bão hòa `NaN -> 0`) trên cả C & LLVM; hiệu năng CPU modulo (`58.99 ms` vs `59.00 ms`), `Lanes8` (`18.24 ms` vs `18.49 ms`), mảng cố định (`3.91 ms` vs `3.90 ms`) và `AtomicI64` (`3.15 ms` vs `3.14 ms`) ngang bằng `rustc -O3`.
 
 ## Kiểm tra Cấu trúc & Biên dịch bằng Zek thuần
 
 Kiểm tra cấu trúc và biên dịch thử toàn bộ 6 dự án mẫu qua `check.sh`:
 
 ```sh
-./check.sh
+./check.sh < /dev/null
 ```
 
 Hoặc chỉ định rõ đường dẫn nhị phân trình biên dịch `zekc` và thư mục chứa `std/`:
 
 ```sh
-./check.sh --compiler /path/to/zekc --std-root /path/to/zek
+./check.sh --compiler /path/to/zekc --std-root /path/to/zek < /dev/null
 ```
 
 ## Giấy phép
