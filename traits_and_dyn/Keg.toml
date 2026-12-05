@@ -1,0 +1,8 @@
+# Ví dụ minh họa trait, impl, generics đơn hình hóa và phân phối động dyn Trait
+
+[package]
+name = "traits_and_dyn"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]

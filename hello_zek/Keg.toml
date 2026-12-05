@@ -1,0 +1,8 @@
+# Dự án mẫu mở đầu minh họa Option<T>, Result<T, E>, toán tử `?` và String UTF-8
+
+[package]
+name = "hello_zek"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]

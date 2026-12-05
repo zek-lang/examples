@@ -1,0 +1,8 @@
+# Ví dụ minh họa async fn, .await, block_on và kiểm tra Send/Sync lúc biên dịch
+
+[package]
+name = "async_and_send_sync"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]

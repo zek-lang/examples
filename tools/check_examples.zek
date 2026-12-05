@@ -1,0 +1,475 @@
+module tools.check_examples;
+
+// Công cụ kiểm tra cấu trúc, vệ sinh và kiểm dịch biên dịch 6 dự án mẫu Zek (100% thuần Zek, --host-sys).
+// Biến môi trường:
+//   ZEK_EXAMPLES_ROOT : thư mục gốc chứa 6 dự án mẫu (mặc định ".")
+//   ZEKC_BIN          : tùy chọn, đường dẫn nhị phân zekc để chạy kiểm tra cú pháp/kiểu
+//   ZEK_STD_ROOT      : tùy chọn, đường dẫn thư mục chứa std/ để kiểm tra prod_kv_server
+
+fn ce_emit_buf(b: ref_buffer_i32, off: i32, len: i32) -> i32 {
+    mut i := 0;
+    while i < len {
+        let _z := output_byte(buffer_get(b, off + i));
+        i = i + 1;
+    }
+    return 0
+}
+
+fn ce_emit_lit(s: own_buffer_i32) -> i32 {
+    let n := buffer_len(s);
+    let rs := borrow(s);
+    return ce_emit_buf(rs, 0, n)
+}
+
+fn ce_emit_i32(v: i32) -> i32 {
+    let _z := output_byte(48 + (v % 10));
+    return 0
+}
+
+fn ce_env_default(key: own_buffer_i32, fallback: own_buffer_i32) -> own_buffer_i32 {
+    let rk := borrow(key);
+    let v := env_get(rk);
+    if buffer_len(v) > 0 { return move(v) }
+    return move(fallback)
+}
+
+fn ce_copy_range(dst: mutref_buffer_i32, doff: i32, src: ref_buffer_i32, soff: i32, len: i32) -> i32 {
+    mut i := 0;
+    while i < len {
+        let _z := buffer_set(dst, doff + i, buffer_get(src, soff + i));
+        i = i + 1;
+    }
+    return doff + len
+}
+
+fn ce_join_path(dir: ref_buffer_i32, rel: ref_buffer_i32) -> own_buffer_i32 {
+    let nd := buffer_len(dir);
+    let nr := buffer_len(rel);
+    mut add_slash := 1;
+    if nd == 0 || buffer_get(dir, nd - 1) == 47 { add_slash = 0; }
+    let out := buffer_new(nd + add_slash + nr);
+    let mo := borrow_mut(out);
+    mut p := ce_copy_range(mo, 0, dir, 0, nd);
+    if add_slash == 1 {
+        let _s := buffer_set(mo, p, 47);
+        p = p + 1;
+    }
+    let _z := ce_copy_range(mo, p, rel, 0, nr);
+    return move(out)
+}
+
+fn ce_eq_range(a: ref_buffer_i32, ao: i32, b: ref_buffer_i32, bo: i32, len: i32) -> bool {
+    mut i := 0;
+    while i < len {
+        if buffer_get(a, ao + i) != buffer_get(b, bo + i) { return false }
+        i = i + 1;
+    }
+    return true
+}
+
+fn ce_find_sub_ci(hay: ref_buffer_i32, needle: ref_buffer_i32) -> i32 {
+    let nh := buffer_len(hay);
+    let nn := buffer_len(needle);
+    if nn == 0 { return 0 }
+    if nn > nh { return -1 }
+    let last := nh - nn;
+    mut i := 0;
+    while i <= last {
+        mut j := 0;
+        mut ok := true;
+        while j < nn && ok {
+            mut c := buffer_get(hay, i + j);
+            if c >= 65 && c <= 90 { c = c + 32; }
+            if c != buffer_get(needle, j) { ok = false; }
+            j = j + 1;
+        }
+        if ok { return i }
+        i = i + 1;
+    }
+    return -1
+}
+
+fn ce_find_sub(hay: ref_buffer_i32, needle: ref_buffer_i32) -> i32 {
+    let nh := buffer_len(hay);
+    let nn := buffer_len(needle);
+    if nn == 0 { return 0 }
+    if nn > nh { return -1 }
+    let last := nh - nn;
+    mut i := 0;
+    while i <= last {
+        if ce_eq_range(hay, i, needle, 0, nn) { return i }
+        i = i + 1;
+    }
+    return -1
+}
+
+fn ce_slice(s: ref_buffer_i32, start: i32, end: i32) -> own_buffer_i32 {
+    if end <= start {
+        let emp := buffer_new(0);
+        return move(emp)
+    }
+    let w := end - start;
+    let out := buffer_new(w);
+    let mo := borrow_mut(out);
+    let _z := ce_copy_range(mo, 0, s, start, w);
+    return move(out)
+}
+
+fn ce_concat(a: ref_buffer_i32, b: ref_buffer_i32) -> own_buffer_i32 {
+    let na := buffer_len(a);
+    let nb := buffer_len(b);
+    let out := buffer_new(na + nb);
+    let mo := borrow_mut(out);
+    let p := ce_copy_range(mo, 0, a, 0, na);
+    let _z := ce_copy_range(mo, p, b, 0, nb);
+    return move(out)
+}
+
+// Tạo từ khóa kiểm tra tên cũ bằng mã ASCII để không chứa chuỗi cấm trực tiếp trong tệp.
+fn ce_make_legacy_brand() -> own_buffer_i32 {
+    let b := buffer_new(6);
+    let mb := borrow_mut(b);
+    let _0 := buffer_set(mb, 0, 97);
+    let _1 := buffer_set(mb, 1, 101);
+    let _2 := buffer_set(mb, 2, 116);
+    let _3 := buffer_set(mb, 3, 104);
+    let _4 := buffer_set(mb, 4, 101);
+    let _5 := buffer_set(mb, 5, 114);
+    return move(b)
+}
+
+fn ce_make_legacy_pkg() -> own_buffer_i32 {
+    let b := buffer_new(5);
+    let mb := borrow_mut(b);
+    let _0 := buffer_set(mb, 0, 97);
+    let _1 := buffer_set(mb, 1, 101);
+    let _2 := buffer_set(mb, 2, 112);
+    let _3 := buffer_set(mb, 3, 107);
+    let _4 := buffer_set(mb, 4, 103);
+    return move(b)
+}
+
+fn ce_make_legacy_coauthor() -> own_buffer_i32 {
+    let b := buffer_new(14);
+    let mb := borrow_mut(b);
+    let _0 := buffer_set(mb, 0, 99);
+    let _1 := buffer_set(mb, 1, 111);
+    let _2 := buffer_set(mb, 2, 45);
+    let _3 := buffer_set(mb, 3, 97);
+    let _4 := buffer_set(mb, 4, 117);
+    let _5 := buffer_set(mb, 5, 116);
+    let _6 := buffer_set(mb, 6, 104);
+    let _7 := buffer_set(mb, 7, 111);
+    let _8 := buffer_set(mb, 8, 114);
+    let _9 := buffer_set(mb, 9, 101);
+    let _a := buffer_set(mb, 10, 100);
+    let _b := buffer_set(mb, 11, 45);
+    let _c := buffer_set(mb, 12, 98);
+    let _d := buffer_set(mb, 13, 121);
+    return move(b)
+}
+
+fn ce_ends_legacy_ext(name: ref_buffer_i32) -> bool {
+    let n := buffer_len(name);
+    return n >= 3 && buffer_get(name, n - 3) == 46 && buffer_get(name, n - 2) == 97 && buffer_get(name, n - 1) == 101
+}
+
+fn ce_make_personal_prefix() -> own_buffer_i32 {
+    let b := buffer_new(7);
+    let mb := borrow_mut(b);
+    let _0 := buffer_set(mb, 0, 47);
+    let _1 := buffer_set(mb, 1, 85);
+    let _2 := buffer_set(mb, 2, 115);
+    let _3 := buffer_set(mb, 3, 101);
+    let _4 := buffer_set(mb, 4, 114);
+    let _5 := buffer_set(mb, 5, 115);
+    let _6 := buffer_set(mb, 6, 47);
+    return move(b)
+}
+
+fn ce_check_file_hygiene(fpath: ref_buffer_i32) -> i32 {
+    if ce_ends_legacy_ext(fpath) { return 1 }
+    if fs_exists(fpath) != 1 { return 1 }
+    let data := fs_read(fpath);
+    let rdata := borrow(data);
+    let b0 := ce_make_legacy_brand();
+    let b1 := ce_make_legacy_pkg();
+    let b2 := ce_make_legacy_coauthor();
+    let b3 := ce_make_personal_prefix();
+    let rb0 := borrow(b0);
+    let rb1 := borrow(b1);
+    let rb2 := borrow(b2);
+    let rb3 := borrow(b3);
+    if ce_find_sub_ci(rdata, rb0) >= 0 { return 1 }
+    if ce_find_sub_ci(rdata, rb1) >= 0 { return 1 }
+    if ce_find_sub_ci(rdata, rb2) >= 0 { return 1 }
+    if ce_find_sub(rdata, rb3) >= 0 { return 1 }
+    return 0
+}
+
+fn ce_check_dir_rec(dir: ref_buffer_i32, depth: i32) -> i32 {
+    if depth > 6 { return 0 }
+    if fs_exists(dir) != 2 { return 1 }
+    let lst := fs_list(dir);
+    let rl := borrow(lst);
+    let n := buffer_len(lst);
+    mut p := 0;
+    while p < n {
+        mut le := p;
+        while le < n && buffer_get(rl, le) != 10 { le = le + 1; }
+        let name := ce_slice(rl, p, le);
+        p = le + 1;
+        if buffer_len(name) > 0 {
+            let rname := borrow(name);
+            if buffer_get(rname, 0) != 46 {
+                let full := ce_join_path(dir, rname);
+                let rf := borrow(full);
+                let kind := fs_exists(rf);
+                if kind == 2 {
+                    let s_tgt := bytes("target");
+                    let rtgt := borrow(s_tgt);
+                    if buffer_len(name) != 6 || !ce_eq_range(rname, 0, rtgt, 0, 6) {
+                        if ce_check_dir_rec(rf, depth + 1) != 0 { return 1 }
+                    }
+                } else {
+                    if kind == 1 {
+                        if ce_check_file_hygiene(rf) != 0 { return 1 }
+                    }
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn ce_check_toml(toml_path: ref_buffer_i32, proj_name: ref_buffer_i32) -> i32 {
+    if fs_exists(toml_path) != 1 { return 1 }
+    let data := fs_read(toml_path);
+    let rd := borrow(data);
+    let k_pkg := bytes("[package]");
+    let rpkg := borrow(k_pkg);
+    if ce_find_sub(rd, rpkg) < 0 { return 1 }
+
+    let np1 := bytes("name = \"");
+    let np2 := bytes("\"");
+    let rnp1 := borrow(np1);
+    let rnp2 := borrow(np2);
+    let n0 := ce_concat(rnp1, proj_name);
+    let rn0 := borrow(n0);
+    let nfull := ce_concat(rn0, rnp2);
+    let rnfull := borrow(nfull);
+    if ce_find_sub(rd, rnfull) < 0 { return 1 }
+
+    let k_ver := bytes("version = \"");
+    let rver := borrow(k_ver);
+    if ce_find_sub(rd, rver) < 0 { return 1 }
+
+    let k_ent := bytes("entry = \"src/main.zek\"");
+    let rent := borrow(k_ent);
+    if ce_find_sub(rd, rent) < 0 { return 1 }
+    return 0
+}
+
+fn ce_argv_put(dst: mutref_buffer_i32, off: i32, data: ref_buffer_i32, len: i32) -> i32 {
+    let _0 := buffer_set(dst, off, len & 255);
+    let _1 := buffer_set(dst, off + 1, (len >> 8) & 255);
+    let _2 := buffer_set(dst, off + 2, (len >> 16) & 255);
+    let _3 := buffer_set(dst, off + 3, (len >> 24) & 255);
+    return ce_copy_range(dst, off + 4, data, 0, len)
+}
+
+fn ce_bool_str(v: bool) -> own_buffer_i32 {
+    if v { let b := bytes("1"); return move(b) }
+    let b := bytes("0");
+    return move(b)
+}
+
+fn ce_run_sh3(cmd: own_buffer_i32, a1: ref_buffer_i32, a2: ref_buffer_i32, a3: ref_buffer_i32, a4: ref_buffer_i32, a5: ref_buffer_i32) -> i32 {
+    let sh := bytes("/bin/sh");
+    let fc := bytes("-c");
+    let s0 := bytes("sh");
+    let scr := buffer_new(16384);
+    let ms := borrow_mut(scr);
+    mut off := 0;
+    let rfc := borrow(fc);
+    let rcmd := borrow(cmd);
+    let rs0 := borrow(s0);
+    off = ce_argv_put(ms, off, rfc, buffer_len(fc));
+    off = ce_argv_put(ms, off, rcmd, buffer_len(cmd));
+    off = ce_argv_put(ms, off, rs0, buffer_len(s0));
+    off = ce_argv_put(ms, off, a1, buffer_len(a1));
+    off = ce_argv_put(ms, off, a2, buffer_len(a2));
+    off = ce_argv_put(ms, off, a3, buffer_len(a3));
+    off = ce_argv_put(ms, off, a4, buffer_len(a4));
+    off = ce_argv_put(ms, off, a5, buffer_len(a5));
+
+    let rscr := borrow(scr);
+    let argv := ce_slice(rscr, 0, off);
+    let emp := buffer_new(0);
+    let rsh := borrow(sh);
+    let ra := borrow(argv);
+    let re := borrow(emp);
+    let rc := proc_run(rsh, ra, re, 60000);
+    let _o := proc_stdout();
+    let _e := proc_stderr();
+    return rc
+}
+
+fn ce_has_main_ll(tool_dir: ref_buffer_i32) -> bool {
+    if buffer_len(tool_dir) <= 0 { return false }
+    let nm := bytes("main_ll");
+    let rnm := borrow(nm);
+    let p := ce_join_path(tool_dir, rnm);
+    let rp := borrow(p);
+    return fs_exists(rp) == 1
+}
+
+fn ce_compile_check(zekc_bin: ref_buffer_i32, mod_root: ref_buffer_i32, entry_rel: ref_buffer_i32, mode: i32, tool_dir: ref_buffer_i32, std_root: ref_buffer_i32) -> i32 {
+    let emp := buffer_new(0);
+    let remp := borrow(emp);
+    if mode == 0 {
+        let cmd := bytes("ZEK_CMD=check ZEK_SELF=\"$1\" ZEK_MODULE_ROOT=\"$2\" ZEK_ENTRY=\"$3\" \"$1\" </dev/null >/dev/null");
+        return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, remp, remp)
+    }
+    if mode == 4 {
+        let cmd := bytes("ZEK_CMD=check ZEK_SELF=\"$1\" ZEK_SINGLE=1 ZEK_MODULE_ROOT=\"$2\" ZEK_ENTRY=\"$2/$3\" \"$1\" </dev/null >/dev/null");
+        return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, remp, remp)
+    }
+    if (mode == 1 || mode == 2) && ce_has_main_ll(tool_dir) {
+        let tg := bytes("wasm32");
+        let rtg := borrow(tg);
+        let cmd := bytes("d=$(mktemp -d);trap 'rm -rf \"$d\"' EXIT;ZEK_CMD=emit-ll ZEK_SELF=\"$1\" ZEK_TOOL_DIR=\"$4\" ZEK_TARGET=\"$5\" ZEK_MODULE_ROOT=\"$2\" ZEK_ENTRY=\"$3\" ZEK_OUT=\"$d/o.ll\" \"$1\" </dev/null >/dev/null");
+        if mode == 1 {
+            return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, tool_dir, rtg)
+        }
+        return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, tool_dir, remp)
+    }
+    if mode == 3 && ce_has_main_ll(tool_dir) && buffer_len(std_root) > 0 {
+        let stp := bytes("std");
+        let rstp := borrow(stp);
+        let sdir := ce_join_path(std_root, rstp);
+        let rsdir := borrow(sdir);
+        if fs_exists(rsdir) == 2 {
+            let cmd := bytes("d=$(mktemp -d);trap 'rm -rf \"$d\"' EXIT;ln -s \"$5/std\" \"$d/std\";ln -s \"$2/src\" \"$d/src\";ZEK_CMD=emit-ll ZEK_SELF=\"$1\" ZEK_TOOL_DIR=\"$4\" ZEK_MODULE_ROOT=\"$d\" ZEK_ENTRY=src/main.zek ZEK_OUT=\"$d/s.ll\" \"$1\" </dev/null >/dev/null");
+            return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, tool_dir, std_root)
+        }
+    }
+    let cmd_f := bytes("d=$(mktemp -d);trap 'rm -rf \"$d\"' EXIT;ZEK_CMD=flatten ZEK_SELF=\"$1\" ZEK_MODULE_ROOT=\"$2\" ZEK_ENTRY=\"$3\" ZEK_OUT=\"$d/f.zek\" \"$1\" </dev/null >/dev/null");
+    return ce_run_sh3(move(cmd_f), zekc_bin, mod_root, entry_rel, remp, remp)
+}
+
+fn ce_example_name(idx: i32) -> own_buffer_i32 {
+    if idx == 0 { let b := bytes("hello_zek"); return move(b) }
+    if idx == 1 { let b := bytes("traits_and_dyn"); return move(b) }
+    if idx == 2 { let b := bytes("async_and_send_sync"); return move(b) }
+    if idx == 3 { let b := bytes("wasm32_module"); return move(b) }
+    if idx == 4 { let b := bytes("c_ffi_interop"); return move(b) }
+    let b := bytes("prod_kv_server");
+    return move(b)
+}
+
+fn ce_verify_one(idx: i32, root: ref_buffer_i32, zekc_bin: ref_buffer_i32, tool_dir: ref_buffer_i32, std_root: ref_buffer_i32) -> i32 {
+    let name := ce_example_name(idx);
+    let rname := borrow(name);
+    let pdir := ce_join_path(root, rname);
+    let rpdir := borrow(pdir);
+    if fs_exists(rpdir) != 2 { return 1 }
+
+    let r_toml := bytes("Keg.toml");
+    let r_main := bytes("src/main.zek");
+    let r_rd := bytes("README.md");
+
+    let rr_toml := borrow(r_toml);
+    let rr_main := borrow(r_main);
+    let rr_rd := borrow(r_rd);
+
+    let p_toml := ce_join_path(rpdir, rr_toml);
+    let p_main := ce_join_path(rpdir, rr_main);
+    let p_rd := ce_join_path(rpdir, rr_rd);
+
+    let rp_toml := borrow(p_toml);
+    let rp_main := borrow(p_main);
+    let rp_rd := borrow(p_rd);
+
+    if ce_check_toml(rp_toml, rname) != 0 { return 1 }
+    if fs_exists(rp_main) != 1 { return 1 }
+    if fs_exists(rp_rd) != 1 { return 1 }
+
+    if idx == 4 {
+        let r_c := bytes("native/helper.c");
+        let rr_c := borrow(r_c);
+        let p_c := ce_join_path(rpdir, rr_c);
+        let rp_c := borrow(p_c);
+        if fs_exists(rp_c) != 1 { return 1 }
+    }
+
+    if ce_check_dir_rec(rpdir, 0) != 0 { return 1 }
+
+    if buffer_len(zekc_bin) > 0 && fs_exists(zekc_bin) == 1 {
+        mut mode := 0;
+        if idx == 1 || idx == 2 { mode = 4; }
+        if idx == 3 { mode = 1; }
+        if idx == 4 { mode = 2; }
+        if idx == 5 { mode = 3; }
+        if ce_compile_check(zekc_bin, rpdir, rr_main, mode, tool_dir, std_root) != 0 { return 1 }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let k_root := bytes("ZEK_EXAMPLES_ROOT");
+    let d_root := bytes(".");
+    let root := ce_env_default(move(k_root), move(d_root));
+
+    let k_bin := bytes("ZEKC_BIN");
+    let d_bin := bytes("");
+    let zekc_bin := ce_env_default(move(k_bin), move(d_bin));
+
+    let k_td := bytes("ZEK_TOOL_DIR");
+    let d_td := bytes("");
+    let tool_dir := ce_env_default(move(k_td), move(d_td));
+
+    let k_std := bytes("ZEK_STD_ROOT");
+    let d_std := bytes("");
+    let std_root := ce_env_default(move(k_std), move(d_std));
+
+    let rroot := borrow(root);
+    let rbin := borrow(zekc_bin);
+    let rtd := borrow(tool_dir);
+    let rstd := borrow(std_root);
+
+    mut passed := 0;
+    mut idx := 0;
+    while idx < 6 {
+        let name := ce_example_name(idx);
+        let nlen := buffer_len(name);
+        let rname := borrow(name);
+        let rc := ce_verify_one(idx, rroot, rbin, rtd, rstd);
+        if rc == 0 {
+            passed = passed + 1;
+            let pfx := bytes("[PASS] ");
+            let _0 := ce_emit_lit(move(pfx));
+            let _1 := ce_emit_buf(rname, 0, nlen);
+            let _2 := output_byte(10);
+        } else {
+            let pfx := bytes("[FAIL] ");
+            let _0 := ce_emit_lit(move(pfx));
+            let _1 := ce_emit_buf(rname, 0, nlen);
+            let _2 := output_byte(10);
+        }
+        idx = idx + 1;
+    }
+
+    let s0 := bytes("Tong ket: ");
+    let _a := ce_emit_lit(move(s0));
+    let _b := ce_emit_i32(passed);
+    let s1 := bytes("/6 vi du dat\n");
+    let _c := ce_emit_lit(move(s1));
+
+    if passed == 6 {
+        let _ex0 := host_exit(0);
+        return 0
+    }
+    let _ex1 := host_exit(1);
+    return 1
+}

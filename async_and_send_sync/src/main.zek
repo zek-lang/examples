@@ -1,0 +1,62 @@
+// Minh họa kiểm tra an toàn luồng (Send/Sync, impl !Send) và hàm bất đồng bộ (async fn / .await / block_on).
+
+struct SafeJob {
+    id: i32,
+    label: String,
+    items: Vec<i32>
+}
+
+struct LocalGuard {
+    fd: i32
+}
+
+impl !Send for LocalGuard {}
+impl !Sync for LocalGuard {}
+
+struct ChannelBox<T: Send + Sync> {
+    payload: T
+}
+
+fn require_send_sync<T: Send + Sync>(_item: T) -> i32 {
+    return 1
+}
+
+async fn leaf_compute(n: i32) -> i32 {
+    return n + 10
+}
+
+async fn build_sum(label: String, flag: i32) -> i32 {
+    if flag <= 0 {
+        return label.len() + 5
+    }
+    let extra := leaf_compute(flag).await;
+    return extra + label.len()
+}
+
+async fn run_pipeline(flag: i32) -> i32 {
+    let v := Vec<i32>::new();
+    let _p1 := v.push(3);
+    let _p2 := v.push(4);
+    let s := String::from("zek");
+    let part1 := build_sum(move(s), flag).await;
+    let part2 := leaf_compute(2).await;
+    return part1 + part2 + v.len()
+}
+
+fn main() -> i32 {
+    let job := SafeJob(1, String::from("ok"), Vec<i32>::new());
+    let boxed := ChannelBox::<SafeJob>(move(job));
+    let checked := require_send_sync::<ChannelBox<SafeJob> >(move(boxed));
+
+    let local := LocalGuard(42);
+    let a := block_on(run_pipeline(6));
+    let b := block_on(run_pipeline(0));
+    // Tương lai chưa được .await vẫn tự giải phóng sạch môi trường sở hữu
+    let _unused := build_sum(String::from("drop-me"), 9);
+
+    // checked=1, a=(16+3)+12+2=33, b=(3+5)+12+2=22 => 56 + local.fd(42) = 98
+    if checked + a + b + local.fd == 98 {
+        return 0
+    }
+    return 1
+}

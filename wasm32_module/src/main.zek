@@ -1,0 +1,61 @@
+module src.main;
+
+// Mô-đun thuần không phụ thuộc OS/libc dành cho mục tiêu wasm32-unknown-unknown (ZEK_TARGET=wasm32).
+// Các hàm `extern "C" fn` được đánh dấu thuộc tính "wasm-export-name" khi phát LLVM IR.
+
+enum CalcMode {
+    Linear: i32,
+    Fib: i32
+}
+
+extern "C" fn zek_fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n
+    }
+    mut a := 0;
+    mut b := 1;
+    mut i := 2;
+    while i <= n {
+        let next := a + b;
+        a = b;
+        b = next;
+        i = i + 1;
+    }
+    return b
+}
+
+extern "C" fn zek_array_sum(seed: i32) -> i32 {
+    let base: [i32; 4] = [seed; 4];
+    let updated := with_at(base, 2, seed + 10);
+    mut acc := 0;
+    mut i := 0;
+    while i < 4 {
+        acc = acc + at(updated, i);
+        i = i + 1;
+    }
+    return acc
+}
+
+extern "C" fn zek_dispatch(kind: i32, arg: i32) -> i32 {
+    if kind == 0 {
+        let mode := CalcMode.Linear(arg);
+        return match mode {
+            Linear(v) => zek_array_sum(v),
+            Fib(n) => zek_fib(n),
+        }
+    }
+    let mode := CalcMode.Fib(arg);
+    return match mode {
+        Linear(v) => zek_array_sum(v),
+        Fib(n) => zek_fib(n),
+    }
+}
+
+fn main() -> i32 {
+    let f := zek_dispatch(1, 10);
+    let s := zek_dispatch(0, 5);
+    if f == 55 && s == 30 {
+        return 0
+    }
+    return 1
+}

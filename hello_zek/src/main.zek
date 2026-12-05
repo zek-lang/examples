@@ -1,0 +1,54 @@
+module src.main;
+
+// Ví dụ khởi đầu với Zek: Option<T>, Result<T, E>, toán tử `?`, String UTF-8 và output_byte.
+
+fn find_nonneg(x: i32) -> Option<i32> {
+    if x >= 0 {
+        return Option::Some(x * 2)
+    }
+    return Option::None
+}
+
+fn parse_port(val: i32) -> Result<i32, String> {
+    if val <= 0 || val > 65535 {
+        return Result::Err(String::from("invalid-port"))
+    }
+    return Result::Ok(val)
+}
+
+fn compute_score(raw_port: i32, delta: i32) -> Result<i32, String> {
+    let guard := String::from("zek-hello");
+    let port := parse_port(raw_port)?;
+    let opt := find_nonneg(delta);
+    let bonus := match opt {
+        Some(v) => v,
+        None => 1,
+    };
+    let glen := guard.len();
+    return Result::Ok(port + bonus + glen)
+}
+
+fn emit_banner() -> i32 {
+    let msg := bytes("Xin chao Zek!\n");
+    let r := borrow(msg);
+    mut i := 0;
+    while i < buffer_len(r) {
+        let _w := output_byte(buffer_get(r, i));
+        i = i + 1;
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let _b := emit_banner();
+    let res := compute_score(8080, 5);
+    let ok_val := match res {
+        Ok(v) => v,
+        Err(_e) => 0,
+    };
+    let bad := compute_score(-1, 5);
+    if bad.is_err() && ok_val == 8099 {
+        return 0
+    }
+    return 1
+}

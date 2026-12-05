@@ -1,0 +1,89 @@
+// Minh họa điều phối tĩnh (generics + trait bounds) và phân phối động (dyn Trait / dyn_box).
+
+trait Worker {
+    fn peek(self: ref_Self) -> i32;
+    fn bump(self: mutref_Self, delta: i32) -> i32;
+}
+
+struct FastWorker {
+    capacity: i32,
+    tag: String
+}
+
+impl Worker for FastWorker {
+    fn peek(self: ref_Self) -> i32 {
+        return self.capacity + self.tag.len()
+    }
+    fn bump(self: mutref_Self, delta: i32) -> i32 {
+        self.capacity = self.capacity + delta;
+        return self.capacity
+    }
+}
+
+struct BatchWorker {
+    base: i32
+}
+
+impl Worker for BatchWorker {
+    fn peek(self: ref_Self) -> i32 {
+        return self.base
+    }
+    fn bump(self: mutref_Self, delta: i32) -> i32 {
+        self.base = self.base + delta * 2;
+        return self.base
+    }
+}
+
+struct Wrapper<T> {
+    item: T
+}
+
+impl<T: Worker> Worker for Wrapper<T> {
+    fn peek(self: ref_Self) -> i32 {
+        return self.item.peek() + 10
+    }
+    fn bump(self: mutref_Self, delta: i32) -> i32 {
+        return self.item.bump(delta)
+    }
+}
+
+fn static_peek<T: Worker>(w: ref_T) -> i32 {
+    return w.peek() * 2
+}
+
+fn run_dyn(w: dyn Worker) -> i32 {
+    let p := w.peek();
+    let b := w.bump(3);
+    return p + b
+}
+
+fn make_worker(kind: i32) -> dyn Worker {
+    if kind == 0 {
+        return FastWorker(10, String::from("ab")) as dyn Worker
+    }
+    return dyn_box::<Worker>(BatchWorker(5))
+}
+
+fn peek_dyn_ref(w: ref_dyn Worker) -> i32 {
+    return w.peek()
+}
+
+fn main() -> i32 {
+    let wrapped := Wrapper::<BatchWorker>(BatchWorker(7));
+    let rw := borrow(wrapped);
+    let s_score := static_peek::<Wrapper<BatchWorker> >(rw);
+
+    let w0 := make_worker(0);
+    let w1 := make_worker(1);
+    let w2: dyn Worker = dyn_box(FastWorker(1, String::from("xyz")));
+    let r2 := borrow(w2);
+    let p2 := peek_dyn_ref(r2);
+    let b2 := w2.bump(4);
+
+    let total := s_score + run_dyn(move(w0)) + run_dyn(move(w1)) + p2 + b2;
+    // s_score=(7+10)*2=34, w0=(12+13)=25, w1=(5+11)=16, p2=4, b2=5 => 84
+    if total == 84 {
+        return 0
+    }
+    return 1
+}

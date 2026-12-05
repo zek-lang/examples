@@ -1,0 +1,9 @@
+target/
+*.o
+*.ll
+*.c
+*.out
+*.wasm
+__pycache__/
+*.pyc
+.DS_Store

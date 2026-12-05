@@ -1,0 +1,13 @@
+# Tệp manifest và cấu hình dịch vụ HTTP/1.1 + JSON KV Store mẫu chuẩn sản xuất
+
+[package]
+name = "prod_kv_server"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]
+
+[server]
+host = "127.0.0.1"
+port = 0
+log_level = "INFO"

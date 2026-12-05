@@ -1,0 +1,538 @@
+module src.main;
+import std.net.tcp;
+import std.net.http;
+import std.sync.atomic;
+import std.sync.mutex;
+
+// Dịch vụ HTTP/1.1 + JSON + KV Store mẫu chuẩn sản xuất (examples/prod_kv_server/src/main.zek).
+// Biên dịch qua đường ống LLVM thuần Zek (main_ir -> main_ssa -> main_pass0 -> main_ll -> clang)
+// liên kết với thư viện runtime C11/POSIX (zek_rt_*) và hỗ trợ cấu hình cổng qua ZEK_KV_PORT.
+
+extern "C" {
+    fn putchar(c: i32) -> i32;
+    fn fflush(stream: i64) -> i32;
+    fn zek_rt_clock_ns() -> i64;
+}
+
+struct KvServer {
+    mu: i64,
+    shutdown_flag: i64,
+    req_total: i64,
+    req_puts: i64,
+    req_gets: i64,
+    req_deletes: i64,
+    req_errors: i64,
+    idx_buf: i64,
+    data_buf: i64,
+}
+
+fn kv_server_new() -> KvServer {
+    return KvServer(
+        mutex_new().handle,
+        atomic_i64_new(i64(0)).handle,
+        atomic_i64_new(i64(0)).handle,
+        atomic_i64_new(i64(0)).handle,
+        atomic_i64_new(i64(0)).handle,
+        atomic_i64_new(i64(0)).handle,
+        atomic_i64_new(i64(0)).handle,
+        net_buf_new(i64(512)).handle,
+        net_buf_new(i64(4096)).handle
+    )
+}
+
+fn kv_server_free(srv: KvServer) -> bool {
+    mut ok := mutex_free(Mutex(srv.mu));
+    ok = atomic_i64_free(AtomicI64(srv.shutdown_flag)) && ok;
+    ok = atomic_i64_free(AtomicI64(srv.req_total)) && ok;
+    ok = atomic_i64_free(AtomicI64(srv.req_puts)) && ok;
+    ok = atomic_i64_free(AtomicI64(srv.req_gets)) && ok;
+    ok = atomic_i64_free(AtomicI64(srv.req_deletes)) && ok;
+    ok = atomic_i64_free(AtomicI64(srv.req_errors)) && ok;
+    ok = net_buf_free(NetBuf(srv.idx_buf)) && ok;
+    return net_buf_free(NetBuf(srv.data_buf)) && ok
+}
+
+fn kv_nb_i32_le(b: NetBuf, off: i64, v: i32, write: bool) -> i32 {
+    mut z := false;
+    if write {
+        if off < i64(0) {
+            z = http_buf_push4(b, v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255);
+        } else {
+            z = net_buf_set(b, off, v & 255);
+            z = net_buf_set(b, off + i64(1), (v >> 8) & 255);
+            z = net_buf_set(b, off + i64(2), (v >> 16) & 255);
+            z = net_buf_set(b, off + i64(3), (v >> 24) & 255);
+        }
+        return 0
+    }
+    return (net_buf_get(b, off) & 255) |
+           ((net_buf_get(b, off + i64(1)) & 255) << 8) |
+           ((net_buf_get(b, off + i64(2)) & 255) << 16) |
+           ((net_buf_get(b, off + i64(3)) & 255) << 24)
+}
+
+fn kv_push_json_quoted(dst: NetBuf, src: NetBuf) -> bool {
+    mut z := net_buf_push(dst, 34);
+    mut i := i64(0);
+    mut c := 0;
+    while i < net_buf_len(src) {
+        c = net_buf_get(src, i);
+        if c == 34 || c == 92 { z = http_buf_push2(dst, 92, c); }
+        else { if c == 8  { z = http_buf_push2(dst, 92, 98); }
+        else { if c == 12 { z = http_buf_push2(dst, 92, 102); }
+        else { if c == 10 { z = http_buf_push2(dst, 92, 110); }
+        else { if c == 13 { z = http_buf_push2(dst, 92, 114); }
+        else { if c == 9  { z = http_buf_push2(dst, 92, 116); }
+        else { if c < 32  {
+            z = http_buf_push4(dst, 92, 117, 48, 48);
+            if ((c >> 4) & 15) < 10 { z = net_buf_push(dst, 48 + ((c >> 4) & 15)); }
+            else { z = net_buf_push(dst, 87 + ((c >> 4) & 15)); }
+            if (c & 15) < 10 { z = net_buf_push(dst, 48 + (c & 15)); }
+            else { z = net_buf_push(dst, 87 + (c & 15)); }
+        } else { z = net_buf_push(dst, c); } } } } } } }
+        i = i + i64(1);
+    }
+    return net_buf_push(dst, 34)
+}
+
+fn kv_inc(h: i64) -> i64 {
+    return atomic_i64_fetch_add(AtomicI64(h), i64(1), atomic_order_seq_cst())
+}
+
+fn kv_load(h: i64) -> i64 {
+    return atomic_i64_load(AtomicI64(h), atomic_order_seq_cst())
+}
+
+fn kv_skip_ws(b: NetBuf, start: i64) -> i64 {
+    mut p := start;
+    while p < net_buf_len(b) && (net_buf_get(b, p) == 32 || net_buf_get(b, p) == 9 || net_buf_get(b, p) == 10 || net_buf_get(b, p) == 13) {
+        p = p + i64(1);
+    }
+    return p
+}
+
+fn kv_push_lit(dst: NetBuf, tag: i32) -> bool {
+    mut z := false;
+    if tag == 1 {
+        z = http_buf_push4(dst, 123, 34, 115, 116);
+        z = http_buf_push4(dst, 97, 116, 117, 115);
+        z = http_buf_push4(dst, 34, 58, 34, 111);
+        z = http_buf_push4(dst, 107, 34, 44, 34);
+        z = http_buf_push4(dst, 115, 101, 114, 118);
+        z = http_buf_push4(dst, 105, 99, 101, 34);
+        z = http_buf_push4(dst, 58, 34, 112, 114);
+        z = http_buf_push4(dst, 111, 100, 95, 107);
+        z = http_buf_push4(dst, 118, 95, 115, 101);
+        z = http_buf_push4(dst, 114, 118, 101, 114);
+        return http_buf_push2(dst, 34, 125)
+    }
+    if tag == 2 {
+        z = http_buf_push4(dst, 123, 34, 115, 116);
+        z = http_buf_push4(dst, 97, 116, 117, 115);
+        z = http_buf_push4(dst, 34, 58, 34, 115);
+        z = http_buf_push4(dst, 104, 117, 116, 116);
+        z = http_buf_push4(dst, 105, 110, 103, 95);
+        z = http_buf_push4(dst, 100, 111, 119, 110);
+        return http_buf_push2(dst, 34, 125)
+    }
+    if tag >= 3 && tag <= 5 {
+        z = http_buf_push4(dst, 123, 34, 101, 114);
+        z = http_buf_push4(dst, 114, 111, 114, 34);
+        z = http_buf_push2(dst, 58, 34);
+        if tag == 3 { z = http_buf_push4(dst, 110, 111, 116, 95); z = http_buf_push4(dst, 102, 111, 117, 110); z = net_buf_push(dst, 100); }
+        else { if tag == 4 { z = http_buf_push4(dst, 105, 110, 118, 97); z = http_buf_push4(dst, 108, 105, 100, 95); z = http_buf_push2(dst, 107, 101); z = net_buf_push(dst, 121); }
+        else { z = http_buf_push4(dst, 98, 97, 100, 95); z = http_buf_push4(dst, 114, 101, 113, 117); z = http_buf_push2(dst, 101, 115); z = net_buf_push(dst, 116); } }
+        return http_buf_push2(dst, 34, 125)
+    }
+    if tag == 6 { z = http_buf_push4(dst, 123, 34, 115, 116); z = http_buf_push4(dst, 97, 116, 117, 115); z = http_buf_push4(dst, 34, 58, 34, 111); z = http_buf_push4(dst, 107, 34, 44, 34); z = http_buf_push4(dst, 107, 101, 121, 34); return net_buf_push(dst, 58) }
+    if tag == 7 { z = http_buf_push4(dst, 44, 34, 99, 114); z = http_buf_push4(dst, 101, 97, 116, 101); z = http_buf_push2(dst, 100, 34); return net_buf_push(dst, 58) }
+    if tag == 8 { z = http_buf_push4(dst, 123, 34, 107, 101); z = http_buf_push2(dst, 121, 34); return net_buf_push(dst, 58) }
+    if tag == 9 { z = http_buf_push4(dst, 44, 34, 118, 97); z = http_buf_push4(dst, 108, 117, 101, 34); return net_buf_push(dst, 58) }
+    if tag == 10 { z = http_buf_push4(dst, 123, 34, 115, 116); z = http_buf_push4(dst, 97, 116, 117, 115); z = http_buf_push4(dst, 34, 58, 34, 100); z = http_buf_push4(dst, 101, 108, 101, 116); z = http_buf_push4(dst, 101, 100, 34, 44); z = http_buf_push4(dst, 34, 107, 101, 121); return http_buf_push2(dst, 34, 58) }
+    if tag == 11 { z = http_buf_push4(dst, 123, 34, 114, 101); z = http_buf_push4(dst, 113, 117, 101, 115); return http_buf_push4(dst, 116, 115, 34, 58) }
+    if tag == 12 { z = http_buf_push4(dst, 44, 34, 112, 117); return http_buf_push4(dst, 116, 115, 34, 58) }
+    if tag == 13 { z = http_buf_push4(dst, 44, 34, 103, 101); return http_buf_push4(dst, 116, 115, 34, 58) }
+    if tag == 14 { z = http_buf_push4(dst, 44, 34, 100, 101); z = http_buf_push4(dst, 108, 101, 116, 101); z = http_buf_push2(dst, 115, 34); return net_buf_push(dst, 58) }
+    if tag == 15 { z = http_buf_push4(dst, 44, 34, 101, 114); z = http_buf_push4(dst, 114, 111, 114, 115); return http_buf_push2(dst, 34, 58) }
+    if tag == 16 { z = http_buf_push4(dst, 44, 34, 107, 101); return http_buf_push4(dst, 121, 115, 34, 58) }
+    if tag == 17 { z = http_buf_push4(dst, 123, 34, 116, 115); z = http_buf_push4(dst, 95, 110, 115, 34); return net_buf_push(dst, 58) }
+    z = http_buf_push4(dst, 44, 34, 108, 101); z = http_buf_push4(dst, 118, 101, 108, 34); z = http_buf_push4(dst, 58, 34, 73, 78); z = http_buf_push4(dst, 70, 79, 34, 44); z = http_buf_push4(dst, 34, 112, 111, 114); z = http_buf_push2(dst, 116, 34); return net_buf_push(dst, 58)
+}
+
+fn kv_json_scan_str(b: NetBuf, pos: i64) -> i64 {
+    if pos >= net_buf_len(b) || net_buf_get(b, pos) != 34 { return i64(-1) }
+    mut p := pos + i64(1);
+    mut c := 0;
+    while p < net_buf_len(b) {
+        c = net_buf_get(b, p);
+        if c == 34 { return p + i64(1) }
+        if c < 32 { return i64(-1) }
+        if c == 92 {
+            if p + i64(1) >= net_buf_len(b) { return i64(-1) }
+            c = net_buf_get(b, p + i64(1));
+            if c == 34 || c == 92 || c == 47 || c == 98 || c == 102 || c == 110 || c == 114 || c == 116 { p = p + i64(2); }
+            else { if c == 117 && p + i64(6) <= net_buf_len(b) {
+                p = p + i64(2);
+                c = 0;
+                while c < 4 {
+                    if !((net_buf_get(b, p) >= 48 && net_buf_get(b, p) <= 57) ||
+                         (net_buf_get(b, p) >= 97 && net_buf_get(b, p) <= 102) ||
+                         (net_buf_get(b, p) >= 65 && net_buf_get(b, p) <= 70)) { return i64(-1) }
+                    p = p + i64(1);
+                    c = c + 1;
+                }
+            }
+            else { return i64(-1) } }
+        } else { p = p + i64(1); }
+    }
+    return i64(-1)
+}
+
+fn kv_extract_put_payload(body: NetBuf, out_val: NetBuf) -> i32 {
+    mut z := net_buf_clear(out_val);
+    mut p := kv_skip_ws(body, i64(0));
+    if p >= net_buf_len(body) { return -1 }
+    if net_buf_get(body, p) != 123 {
+        p = i64(0);
+        while p < net_buf_len(body) { z = net_buf_push(out_val, net_buf_get(body, p)); p = p + i64(1); }
+        return 0
+    }
+    p = kv_skip_ws(body, p + i64(1));
+    if p >= net_buf_len(body) || net_buf_get(body, p) == 125 { return -1 }
+    mut found := 0;
+    mut ke := i64(0);
+    while p < net_buf_len(body) {
+        if net_buf_get(body, p) != 34 { return -1 }
+        ke = kv_json_scan_str(body, p);
+        if ke < i64(0) { return -1 }
+        if (ke - p == i64(7)) && net_buf_get(body, p + i64(1)) == 118 && net_buf_get(body, p + i64(2)) == 97 && net_buf_get(body, p + i64(3)) == 108 && net_buf_get(body, p + i64(4)) == 117 && net_buf_get(body, p + i64(5)) == 101 {
+            found = found | 2;
+        } else {
+            found = found & 1;
+        }
+        p = kv_skip_ws(body, ke);
+        if p >= net_buf_len(body) || net_buf_get(body, p) != 58 { return -1 }
+        p = kv_skip_ws(body, p + i64(1));
+        if p >= net_buf_len(body) { return -1 }
+        if net_buf_get(body, p) == 34 {
+            ke = kv_json_scan_str(body, p);
+            if ke < i64(0) { return -1 }
+            if (found & 2) != 0 {
+                z = net_buf_clear(out_val);
+                p = p + i64(1);
+                while p < ke - i64(1) {
+                    if net_buf_get(body, p) == 92 {
+                        p = p + i64(1);
+                        if net_buf_get(body, p) == 110 { z = net_buf_push(out_val, 10); }
+                        else { if net_buf_get(body, p) == 114 { z = net_buf_push(out_val, 13); }
+                        else { if net_buf_get(body, p) == 116 { z = net_buf_push(out_val, 9); }
+                        else { z = net_buf_push(out_val, net_buf_get(body, p)); } } }
+                    } else { z = net_buf_push(out_val, net_buf_get(body, p)); }
+                    p = p + i64(1);
+                }
+                found = found | 1;
+            }
+            p = ke;
+        } else {
+            ke = p;
+            while p < net_buf_len(body) && net_buf_get(body, p) != 44 && net_buf_get(body, p) != 125 { p = p + i64(1); }
+            if p <= ke { return -1 }
+        }
+        p = kv_skip_ws(body, p);
+        if p >= net_buf_len(body) { return -1 }
+        if net_buf_get(body, p) == 44 {
+            p = kv_skip_ws(body, p + i64(1));
+        } else { if net_buf_get(body, p) == 125 {
+            p = kv_skip_ws(body, p + i64(1));
+            if p != net_buf_len(body) { return -1 }
+            if (found & 1) != 0 { return 1 }
+            p = i64(0);
+            while p < net_buf_len(body) { z = net_buf_push(out_val, net_buf_get(body, p)); p = p + i64(1); }
+            return 0
+        } else { return -1 } }
+    }
+    return -1
+}
+
+// Thao tác kho KV đồng bộ hóa bằng Mutex: op=0 get, op=1 put, op=2 delete, op=3 count.
+fn kv_store_op(srv: KvServer, op: i32, key: NetBuf, val: NetBuf) -> i64 {
+    mut z := mutex_lock(Mutex(srv.mu));
+    let ib := NetBuf(srv.idx_buf);
+    let db := NetBuf(srv.data_buf);
+    mut off := i64(0);
+    mut slot := i64(-1);
+    mut cnt := i64(0);
+    mut i := i64(0);
+    while off + i64(20) <= net_buf_len(ib) {
+        if kv_nb_i32_le(ib, off, 0, false) == 1 {
+            cnt = cnt + i64(1);
+            if op != 3 && slot < i64(0) && i64(kv_nb_i32_le(ib, off + i64(8), 0, false)) == net_buf_len(key) {
+                i = i64(0);
+                while i < net_buf_len(key) && net_buf_get(db, i64(kv_nb_i32_le(ib, off + i64(4), 0, false)) + i) == net_buf_get(key, i) { i = i + i64(1); }
+                if i == net_buf_len(key) { slot = off; }
+            }
+        }
+        off = off + i64(20);
+    }
+    if op == 3 { z = mutex_unlock(Mutex(srv.mu)); return cnt }
+    if op == 0 {
+        z = net_buf_clear(val);
+        if slot >= i64(0) {
+            off = i64(kv_nb_i32_le(ib, slot + i64(12), 0, false));
+            cnt = i64(kv_nb_i32_le(ib, slot + i64(16), 0, false));
+            i = i64(0);
+            while i < cnt { z = net_buf_push(val, net_buf_get(db, off + i)); i = i + i64(1); }
+            z = mutex_unlock(Mutex(srv.mu));
+            return i64(1)
+        }
+        z = mutex_unlock(Mutex(srv.mu));
+        return i64(0)
+    }
+    if op == 2 {
+        if slot >= i64(0) { i = i64(kv_nb_i32_le(ib, slot, 0, true)); z = mutex_unlock(Mutex(srv.mu)); return i64(1) }
+        z = mutex_unlock(Mutex(srv.mu));
+        return i64(0)
+    }
+    cnt = net_buf_len(val);
+    if slot >= i64(0) {
+        if cnt <= i64(kv_nb_i32_le(ib, slot + i64(16), 0, false)) {
+            off = i64(kv_nb_i32_le(ib, slot + i64(12), 0, false));
+            i = i64(0);
+            while i < cnt { z = net_buf_set(db, off + i, net_buf_get(val, i)); i = i + i64(1); }
+        } else {
+            off = net_buf_len(db);
+            i = i64(0);
+            while i < cnt { z = net_buf_push(db, net_buf_get(val, i)); i = i + i64(1); }
+            i = i64(kv_nb_i32_le(ib, slot + i64(12), i32(off), true));
+        }
+        i = i64(kv_nb_i32_le(ib, slot + i64(16), i32(cnt), true));
+        z = mutex_unlock(Mutex(srv.mu));
+        return i64(0)
+    }
+    off = net_buf_len(db);
+    i = i64(0);
+    while i < net_buf_len(key) { z = net_buf_push(db, net_buf_get(key, i)); i = i + i64(1); }
+    slot = net_buf_len(db);
+    i = i64(0);
+    while i < cnt { z = net_buf_push(db, net_buf_get(val, i)); i = i + i64(1); }
+    i = i64(kv_nb_i32_le(ib, i64(-1), 1, true));
+    i = i64(kv_nb_i32_le(ib, i64(-1), i32(off), true));
+    i = i64(kv_nb_i32_le(ib, i64(-1), i32(net_buf_len(key)), true));
+    i = i64(kv_nb_i32_le(ib, i64(-1), i32(slot), true));
+    i = i64(kv_nb_i32_le(ib, i64(-1), i32(cnt), true));
+    z = mutex_unlock(Mutex(srv.mu));
+    return i64(1)
+}
+
+fn kv_handle_request(srv: KvServer, method_code: i32, path: NetBuf, req_body: NetBuf, resp_body: NetBuf) -> i32 {
+    mut z := net_buf_clear(resp_body);
+    mut i := kv_inc(srv.req_total);
+    if method_code == http_method_invalid() {
+        i = kv_inc(srv.req_errors);
+        z = kv_push_lit(resp_body, 5);
+        return 400
+    }
+    if method_code == http_method_get() && net_buf_len(path) == i64(7) && net_buf_get(path, i64(0)) == 47 && net_buf_get(path, i64(1)) == 104 && net_buf_get(path, i64(6)) == 104 {
+        z = kv_push_lit(resp_body, 1);
+        return 200
+    }
+    if method_code == http_method_get() && net_buf_len(path) == i64(8) && net_buf_get(path, i64(0)) == 47 && net_buf_get(path, i64(1)) == 109 && net_buf_get(path, i64(7)) == 115 {
+        z = kv_push_lit(resp_body, 11);
+        z = http_buf_push_decimal(resp_body, kv_load(srv.req_total));
+        z = kv_push_lit(resp_body, 12);
+        z = http_buf_push_decimal(resp_body, kv_load(srv.req_puts));
+        z = kv_push_lit(resp_body, 13);
+        z = http_buf_push_decimal(resp_body, kv_load(srv.req_gets));
+        z = kv_push_lit(resp_body, 14);
+        z = http_buf_push_decimal(resp_body, kv_load(srv.req_deletes));
+        z = kv_push_lit(resp_body, 15);
+        z = http_buf_push_decimal(resp_body, kv_load(srv.req_errors));
+        z = kv_push_lit(resp_body, 16);
+        z = http_buf_push_decimal(resp_body, kv_store_op(srv, 3, path, req_body));
+        z = net_buf_push(resp_body, 125);
+        return 200
+    }
+    if method_code == http_method_post() && net_buf_len(path) == i64(9) && net_buf_get(path, i64(0)) == 47 && net_buf_get(path, i64(1)) == 115 && net_buf_get(path, i64(8)) == 110 {
+        z = atomic_i64_store(AtomicI64(srv.shutdown_flag), i64(1), atomic_order_seq_cst());
+        z = kv_push_lit(resp_body, 2);
+        return 200
+    }
+    if net_buf_len(path) >= i64(3) && net_buf_get(path, i64(0)) == 47 && net_buf_get(path, i64(1)) == 107 && net_buf_get(path, i64(2)) == 118 {
+        if net_buf_len(path) < i64(5) || net_buf_get(path, i64(3)) != 47 || net_buf_len(path) - i64(4) > i64(256) {
+            i = kv_inc(srv.req_errors);
+            z = kv_push_lit(resp_body, 4);
+            return 400
+        }
+        let key := net_buf_new(i64(128));
+        let val := net_buf_new(i64(256));
+        mut st := 404;
+        i = i64(4);
+        while i < net_buf_len(path) && st == 404 {
+            if net_buf_get(path, i) <= 32 || net_buf_get(path, i) == 47 || net_buf_get(path, i) == 127 {
+                st = 400;
+            } else {
+                z = net_buf_push(key, net_buf_get(path, i));
+                i = i + i64(1);
+            }
+        }
+        if st == 404 {
+            if method_code == http_method_put() {
+                if kv_extract_put_payload(req_body, val) < 0 {
+                    st = 401;
+                } else {
+                    i = kv_store_op(srv, 1, key, val);
+                    z = kv_push_lit(resp_body, 6);
+                    z = kv_push_json_quoted(resp_body, key);
+                    z = kv_push_lit(resp_body, 7);
+                    if i == i64(1) { z = http_buf_push4(resp_body, 116, 114, 117, 101); }
+                    else { z = http_buf_push4(resp_body, 102, 97, 108, 115); z = net_buf_push(resp_body, 101); }
+                    i = kv_inc(srv.req_puts);
+                    z = net_buf_push(resp_body, 125);
+                    st = 200;
+                }
+            } else { if method_code == http_method_get() {
+                i = kv_inc(srv.req_gets);
+                if kv_store_op(srv, 0, key, val) != i64(0) {
+                    z = kv_push_lit(resp_body, 8);
+                    z = kv_push_json_quoted(resp_body, key);
+                    z = kv_push_lit(resp_body, 9);
+                    z = kv_push_json_quoted(resp_body, val);
+                    z = net_buf_push(resp_body, 125);
+                    st = 200;
+                }
+            } else { if method_code == http_method_delete() {
+                i = kv_inc(srv.req_deletes);
+                if kv_store_op(srv, 2, key, val) != i64(0) {
+                    z = kv_push_lit(resp_body, 10);
+                    z = kv_push_json_quoted(resp_body, key);
+                    z = net_buf_push(resp_body, 125);
+                    st = 200;
+                }
+            } } }
+        }
+        z = net_buf_free(key);
+        z = net_buf_free(val);
+        if st == 400 { i = kv_inc(srv.req_errors); z = kv_push_lit(resp_body, 4); return 400 }
+        if st == 401 { i = kv_inc(srv.req_errors); z = kv_push_lit(resp_body, 5); return 400 }
+        if st == 404 { i = kv_inc(srv.req_errors); z = kv_push_lit(resp_body, 3); }
+        return st
+    }
+    i = kv_inc(srv.req_errors);
+    z = kv_push_lit(resp_body, 3);
+    return 404
+}
+
+fn kv_serve(bind_port: i64) -> i32 {
+    let srv := kv_server_new();
+    let lst := tcp_listen(bind_port);
+    mut i := tcp_local_port(lst);
+    mut z := false;
+    if !mutex_is_valid(Mutex(srv.mu)) || !net_buf_is_valid(NetBuf(srv.idx_buf)) || !tcp_listener_is_valid(lst) || i <= i64(0) {
+        z = tcp_listener_close(lst);
+        z = kv_server_free(srv);
+        return 1
+    }
+    let path := net_buf_new(i64(128));
+    z = kv_push_lit(path, 17);
+    z = http_buf_push_decimal(path, zek_rt_clock_ns());
+    z = kv_push_lit(path, 18);
+    z = http_buf_push_decimal(path, i);
+    z = net_buf_push(path, 125);
+    i = i64(0);
+    mut st := 0;
+    while i < net_buf_len(path) { st = putchar(net_buf_get(path, i)); i = i + i64(1); }
+    st = putchar(10);
+    st = fflush(i64(0));
+
+    let req_body := net_buf_new(i64(256));
+    let resp_body := net_buf_new(i64(256));
+    mut sp := i64(0);
+    mut pe := i64(0);
+    mut clen := i64(0);
+    mut ch := 0;
+    st = 0;
+    while kv_load(srv.shutdown_flag) == i64(0) && st >= 0 {
+        st = tcp_listener_poll_readable(lst, i64(100));
+        if st > 0 {
+            let cli := tcp_accept(lst);
+            if !tcp_stream_is_valid(cli) { st = -2; }
+            else {
+                z = net_buf_clear(path);
+                z = net_buf_clear(req_body);
+                ch = 0;
+                while ch >= -1 && net_buf_len(req_body) < i64(16384) {
+                    ch = tcp_read_byte(cli);
+                    if ch < 0 { ch = -2; }
+                    else { z = net_buf_push(req_body, ch); if http_has_header_end(req_body) { ch = -2; } }
+                }
+                st = http_method_invalid();
+                clen = i64(0);
+                if http_has_header_end(req_body) && net_buf_len(req_body) > i64(0) {
+                    i = i64(0);
+                    while i < net_buf_len(req_body) && net_buf_get(req_body, i) != 13 && net_buf_get(req_body, i) != 10 { i = i + i64(1); }
+                    sp = i64(0);
+                    while sp < i && net_buf_get(req_body, sp) != 32 { sp = sp + i64(1); }
+                    if sp > i64(0) && sp < i {
+                        st = http_parse_method(req_body, i64(0), sp);
+                        while sp < i && net_buf_get(req_body, sp) == 32 { sp = sp + i64(1); }
+                        pe = sp;
+                        while pe < i && net_buf_get(req_body, pe) != 32 { pe = pe + i64(1); }
+                        if pe <= sp { st = http_method_invalid(); }
+                        while sp < pe && st != http_method_invalid() { z = net_buf_push(path, net_buf_get(req_body, sp)); sp = sp + i64(1); }
+                    }
+                    i = i + i64(1);
+                    while i < net_buf_len(req_body) && st != http_method_invalid() {
+                        sp = i;
+                        while sp < net_buf_len(req_body) && net_buf_get(req_body, sp) != 10 { sp = sp + i64(1); }
+                        pe = sp;
+                        if pe > i && net_buf_get(req_body, pe - i64(1)) == 13 { pe = pe - i64(1); }
+                        if pe - i >= i64(15) &&
+                           (net_buf_get(req_body, i) & 223) == 67 &&
+                           (net_buf_get(req_body, i + i64(8)) & 223) == 76 &&
+                           (net_buf_get(req_body, i + i64(13)) & 223) == 72 &&
+                           net_buf_get(req_body, i + i64(14)) == 58 {
+                            i = i + i64(15);
+                            while i < pe && (net_buf_get(req_body, i) == 32 || net_buf_get(req_body, i) == 9) { i = i + i64(1); }
+                            while pe > i && (net_buf_get(req_body, pe - i64(1)) == 32 || net_buf_get(req_body, pe - i64(1)) == 9) { pe = pe - i64(1); }
+                            if i >= pe { st = http_method_invalid(); }
+                            while i < pe && st != http_method_invalid() {
+                                ch = net_buf_get(req_body, i);
+                                if ch < 48 || ch > 57 { st = http_method_invalid(); }
+                                else {
+                                    clen = clen * i64(10) + i64(ch - 48);
+                                    if clen > i64(65536) { st = http_method_invalid(); }
+                                }
+                                i = i + i64(1);
+                            }
+                            i = net_buf_len(req_body);
+                        } else {
+                            if sp < net_buf_len(req_body) { i = sp + i64(1); } else { i = net_buf_len(req_body); }
+                        }
+                    }
+                    z = net_buf_clear(req_body);
+                    i = i64(0);
+                    while i < clen && st != http_method_invalid() {
+                        ch = tcp_read_byte(cli);
+                        if ch < 0 { st = http_method_invalid(); }
+                        else { z = net_buf_push(req_body, ch); i = i + i64(1); }
+                    }
+                }
+                st = kv_handle_request(srv, st, path, req_body, resp_body);
+                z = http_write_response(cli, st, resp_body);
+                z = tcp_close(cli);
+                st = 0;
+            }
+        }
+    }
+    z = net_buf_free(path);
+    z = net_buf_free(req_body);
+    z = net_buf_free(resp_body);
+    z = tcp_listener_close(lst);
+    z = kv_server_free(srv);
+    if st < 0 { return 4 }
+    return 0
+}
+
+fn main() -> i32 {
+    return kv_serve(i64(0))
+}

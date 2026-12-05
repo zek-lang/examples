@@ -1,0 +1,8 @@
+# Ví dụ giao tiếp hai chiều với C qua ABI extern "C" ({bool, i32, i64})
+
+[package]
+name = "c_ffi_interop"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]

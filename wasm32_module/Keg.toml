@@ -1,0 +1,8 @@
+# Mô-đun tính toán thuần xuất hàm WebAssembly 32-bit (ZEK_TARGET=wasm32)
+
+[package]
+name = "wasm32_module"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]
