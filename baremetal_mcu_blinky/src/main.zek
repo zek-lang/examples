@@ -1,0 +1,73 @@
+module src.main;
+
+// Firmware bare-metal (#![no_std], #![no_main]) cho ARM Cortex-M4F (thumbv7em-none-eabihf).
+// Sử dụng std.hal.mmio và std.hal.gpio để khởi tạo chân LED trên cổng GPIOA (PA5) an toàn 0-heap.
+// Ghi chú: Khi dựng qua `zekc --no-std` hoặc `keg build`, trình biên dịch tự kích hoạt `#![no_std]`
+// sau bước nạp mô-đun đa tệp và kiểm chứng tĩnh toàn đồ thị gọi hàm với `#[no_alloc]`.
+
+import std.hal.mmio;
+import std.hal.gpio;
+
+// Giá trị đỉnh ngăn xếp ban đầu đặt vào phân đoạn .isr_vector (0x20010000 = đỉnh 64 KiB SRAM trên 0x20000000).
+#[link_section = ".isr_vector"]
+#[no_mangle]
+const ISR_INITIAL_SP: u32 = 536936448; // 0x20010000
+
+// Địa chỉ thanh ghi ngoại vi chuẩn dòng STM32F4 (RCC + GPIOA)
+const RCC_AHB1ENR_ADDR: usize = 1073887280; // 0x40023830
+const GPIOA_MODER_ADDR: usize = 1073872896; // 0x40020000
+const GPIOA_IDR_ADDR: usize = 1073872912;   // 0x40020010
+const GPIOA_ODR_ADDR: usize = 1073872916;   // 0x40020014
+const GPIOA_BSRR_ADDR: usize = 1073872920;  // 0x40020018
+
+// Trình xử lý lỗi nghiêm trọng bắt buộc trong chế độ no_std (không quay về).
+#[panic_handler]
+fn panic() -> ! {
+    loop {
+        unsafe { asm!("wfi", options(nomem, nostack)); }
+    }
+}
+
+// Trình phục vụ ngắt SysTick (Interrupt Service Routine - ISR): đảo trạng thái LED PA5.
+#[no_mangle]
+#[interrupt]
+#[no_alloc]
+fn SysTick_Handler() -> void {
+    let led := gpio_pin_new(GPIOA_MODER_ADDR, GPIOA_IDR_ADDR, GPIOA_ODR_ADDR, GPIOA_BSRR_ADDR, u8(5));
+    let _t := led.toggle();
+    unsafe { asm!("nop", options(nomem, nostack)); }
+}
+
+// Điểm vào khởi động sau reset (Reset_Handler): bật xung clock GPIOA, cấu hình LED và lặp vô hạn.
+#[no_main]
+#[entry]
+#[no_mangle]
+#[no_alloc]
+fn Reset_Handler() -> ! {
+    // Bật xung nhịp ngoại vi cho GPIOA (bit 0 của RCC_AHB1ENR)
+    let rcc := reg_rw32(RCC_AHB1ENR_ADDR);
+    let _clk := rcc.set_bits(u32(1));
+
+    // Khởi tạo chân LED PA5 ở chế độ đẩy-kéo (Push-Pull Output)
+    let led := gpio_pin_new(GPIOA_MODER_ADDR, GPIOA_IDR_ADDR, GPIOA_ODR_ADDR, GPIOA_BSRR_ADDR, u8(5));
+    let _mode := led.set_mode(GPIO_MODE_OUTPUT_PP);
+    let _on := led.set_high();
+
+    // Thanh ghi chỉ đọc IDR kiểm tra mức logic thực tế trên chân PA5
+    let idr_ro := reg_ro32(GPIOA_IDR_ADDR);
+    mut ticks := u32(0);
+
+    loop {
+        let pin_high := (idr_ro.read() & u32(32)) != u32(0);
+        if pin_high {
+            let _off := led.set_low();
+        } else {
+            let _hi := led.set_high();
+        }
+        ticks = ticks + u32(1);
+        if (ticks & u32(65535)) == u32(0) {
+            let _tg := led.toggle();
+        }
+        unsafe { asm!("wfi", options(nomem, nostack)); }
+    }
+}

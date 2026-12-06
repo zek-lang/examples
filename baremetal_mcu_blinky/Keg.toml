@@ -1,0 +1,14 @@
+# Dự án mẫu firmware bare-metal cho vi điều khiển ARM Cortex-M4 (STM32F4-style)
+
+[package]
+name = "baremetal_mcu_blinky"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]
+
+[build]
+no-std = true
+target = "thumbv7em-none-eabihf"
+mcpu = "cortex-m4"
+linker-script = "linker.ld"

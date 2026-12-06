@@ -1,0 +1,8 @@
+# Dự án mẫu bộ điều khiển vòng kín thời gian thực PID + DMA SPSC + Edge AI int8/u8x16 (#[no_alloc])
+
+[package]
+name = "edge_rt_controller"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]

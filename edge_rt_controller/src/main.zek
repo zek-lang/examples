@@ -1,0 +1,116 @@
+module src.main;
+
+// Ví dụ bộ điều khiển biên thời gian thực (Edge Real-Time Controller) 0-heap (#[no_alloc]).
+// Kết hợp:
+// 1. Bộ đệm vòng DMA SPSC không khóa (`std.hal.dma::DmaRingU32`) truyền dữ liệu ADC từ ISR/DMA.
+// 2. Tiền lọc FIR 8-tap + vòng điều khiển PID có anti-windup (`std.dsp.filter::PidController`).
+// 3. Suy luận phân loại cảm biến Edge AI lượng tử hóa `int8` / `u8x16` (`u8x16_dot_i32`, `edge_u8x16_score`).
+
+import std.hal.dma;
+import std.dsp.filter;
+
+// Trọng số mô hình phát hiện bất thường cảm biến dạng lượng tử hóa u8x16
+#[no_alloc]
+fn edge_ai_anomaly_score(sensor_window: u8x16) -> i32 {
+    mut weights := u8x16_splat(u8(2));
+    weights = u8x16_set(weights, 0, u8(4));
+    weights = u8x16_set(weights, 15, u8(5));
+    let s1 := u8x16_dot_i32(sensor_window, weights);
+    let s2 := edge_u8x16_score(sensor_window, weights);
+    if s1 != s2 {
+        return -1
+    }
+    return s1
+}
+
+// Mô phỏng một chu kỳ thu thập mẫu DMA -> lọc FIR -> tính PID -> suy luận Edge AI.
+#[no_alloc]
+fn run_control_cycle() -> i32 {
+    mut dma_rx := dma_ring_u32_new();
+    mut fir := fir8_new([0.125f32; 8]);
+    mut pid := pid_new(0.6f32, 0.25f32, 0.005f32, -100.0f32, 100.0f32);
+
+    // Nạp 16 mẫu cảm biến giả lập (mV) từ DMA vào bộ đệm vòng SPSC 64 phần tử
+    mut i := 0;
+    while i < 16 {
+        let adc_mv := u32(120 + i * 4);
+        if !dma_rx.push(adc_mv) {
+            return 1
+        }
+        i = i + 1;
+    }
+
+    if dma_rx.len() != u32(16) || dma_rx.dropped_count() != u32(0) {
+        return 2
+    }
+
+    // Rút từng mẫu từ DMA ring, lọc nhiễu qua FIR 8-tap và tính tín hiệu điều khiển PID (dt = 10 ms)
+    mut control_out := 0.0f32;
+    mut processed := 0;
+    mut feat_vec := u8x16_splat(u8(0));
+
+    while !dma_rx.is_empty() {
+        let raw := dma_rx.pop_i64();
+        if raw < i64(0) {
+            return 3
+        }
+        let filtered_mv := fir8_step(borrow_mut(fir), f32(raw));
+        control_out = pid.step(200.0f32, filtered_mv, 0.01f32);
+
+        // Lượng tử hóa mẫu đã lọc về thang u8 [0..255] để đưa vào vector đặc trưng Edge AI
+        let q_i8 := quantize_f32_to_i8(filtered_mv * 0.5f32, 1.0f32, 0);
+        mut q_u8 := u8(0);
+        if i32(q_i8) > 0 {
+            q_u8 = u8(i32(q_i8));
+        }
+        if processed < 16 {
+            feat_vec = u8x16_set(feat_vec, processed, q_u8);
+        }
+        processed = processed + 1;
+    }
+
+    if processed != 16 || !dma_rx.is_empty() {
+        return 4
+    }
+
+    // Sau 16 mẫu tăng dần 120..180, trung bình FIR cuối ~ 166 mV < 200 mV => đầu ra PID dương và nằm trong [-100, 100]
+    if control_out <= 0.0f32 || control_out > 100.0f32 {
+        return 5
+    }
+
+    // Suy luận Edge AI bằng tích vô hướng SIMD u8x16_dot_i32 và kiểm tra dot_i8_vec8
+    let score := edge_ai_anomaly_score(feat_vec);
+    if score <= 0 {
+        return 6
+    }
+
+    let a_i8 := [i8(2); 8];
+    let b_i8 := [i8(3); 8];
+    // 8 * (2 * 3) = 48
+    if dot_i8_vec8(a_i8, b_i8) != 48 {
+        return 7
+    }
+
+    // Kiểm tra bảo toàn chống tràn khi DMA ring đầy (64 phần tử)
+    let _rst := dma_rx.reset();
+    mut fill := 0;
+    while fill < 64 {
+        if !dma_rx.push(u32(fill)) {
+            return 8
+        }
+        fill = fill + 1;
+    }
+    if !dma_rx.is_full() || dma_rx.push(u32(999)) {
+        return 9
+    }
+    if dma_rx.dropped_count() != u32(1) {
+        return 10
+    }
+
+    return 0
+}
+
+#[no_alloc]
+fn main() -> i32 {
+    return run_control_cycle()
+}

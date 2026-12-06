@@ -1,10 +1,10 @@
 module tools.check_examples;
 
-// Công cụ kiểm tra cấu trúc, vệ sinh và kiểm dịch biên dịch 6 dự án mẫu Zek (100% thuần Zek, --host-sys).
+// Công cụ kiểm tra cấu trúc, vệ sinh và kiểm dịch biên dịch 9 dự án mẫu Zek (100% thuần Zek, --host-sys).
 // Biến môi trường:
-//   ZEK_EXAMPLES_ROOT : thư mục gốc chứa 6 dự án mẫu (mặc định ".")
+//   ZEK_EXAMPLES_ROOT : thư mục gốc chứa 9 dự án mẫu (mặc định ".")
 //   ZEKC_BIN          : tùy chọn, đường dẫn nhị phân zekc để chạy kiểm tra cú pháp/kiểu
-//   ZEK_STD_ROOT      : tùy chọn, đường dẫn thư mục chứa std/ để kiểm tra prod_kv_server
+//   ZEK_STD_ROOT      : tùy chọn, đường dẫn thư mục chứa std/ để kiểm tra prod_kv_server và 3 ví dụ phần cứng/DSP
 
 fn ce_emit_buf(b: ref_buffer_i32, off: i32, len: i32) -> i32 {
     mut i := 0;
@@ -123,6 +123,15 @@ fn ce_concat(a: ref_buffer_i32, b: ref_buffer_i32) -> own_buffer_i32 {
     let p := ce_copy_range(mo, 0, a, 0, na);
     let _z := ce_copy_range(mo, p, b, 0, nb);
     return move(out)
+}
+
+fn ce_cat3(a: own_buffer_i32, b: own_buffer_i32, c: own_buffer_i32) -> own_buffer_i32 {
+    let ra := borrow(a);
+    let rb := borrow(b);
+    let rc := borrow(c);
+    let ab := ce_concat(ra, rb);
+    let rab := borrow(ab);
+    return ce_concat(rab, rc)
 }
 
 // Tạo từ khóa kiểm tra tên cũ bằng mã ASCII để không chứa chuỗi cấm trực tiếp trong tệp.
@@ -354,6 +363,32 @@ fn ce_compile_check(zekc_bin: ref_buffer_i32, mod_root: ref_buffer_i32, entry_re
             return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, tool_dir, std_root)
         }
     }
+    if mode == 5 && buffer_len(std_root) > 0 {
+        let stp := bytes("std");
+        let rstp := borrow(stp);
+        let sdir := ce_join_path(std_root, rstp);
+        let rsdir := borrow(sdir);
+        if fs_exists(rsdir) == 2 {
+            let p0 := bytes("set -eu;d=$(mktemp -d);trap 'rm -rf \"$d\"' EXIT;ln -s \"$5/std\" \"$d/std\";ln -s \"$2/src\" \"$d/src\";");
+            let p1 := bytes("ZEK_SELF=\"$1\" \"$1\" build --no-std --target=thumbv7em-none-eabihf --mcpu=cortex-m4 --emit=obj --root \"$d\" \"$d/src/main.zek\" -o \"$d/blinky.o\" </dev/null >/dev/null;");
+            let p2 := bytes("test -s \"$d/blinky.o\";NM=/opt/homebrew/opt/llvm/bin/llvm-nm;if [ ! -x \"$NM\" ];then NM=nm;fi;\"$NM\" \"$d/blinky.o\">\"$d/s.txt\";! grep -qE '(^|[[:space:]_])(malloc|calloc|free|printf|fprintf)$' \"$d/s.txt\"");
+            let cmd := ce_cat3(move(p0), move(p1), move(p2));
+            return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, tool_dir, std_root)
+        }
+    }
+    if mode == 6 && buffer_len(std_root) > 0 {
+        let stp := bytes("std");
+        let rstp := borrow(stp);
+        let sdir := ce_join_path(std_root, rstp);
+        let rsdir := borrow(sdir);
+        if fs_exists(rsdir) == 2 {
+            let p0 := bytes("set -eu;d=$(mktemp -d);trap 'rm -rf \"$d\"' EXIT;ln -s \"$5/std\" \"$d/std\";ln -s \"$2/src\" \"$d/src\";");
+            let p1 := bytes("ZEK_SELF=\"$1\" \"$1\" build -O2 --root \"$d\" \"$d/src/main.zek\" -o \"$d/app.bin\" </dev/null >/dev/null;");
+            let p2 := bytes("\"$d/app.bin\" </dev/null >\"$d/out.txt\" 2>\"$d/err.txt\";grep -q 'ok:0' \"$d/err.txt\"");
+            let cmd := ce_cat3(move(p0), move(p1), move(p2));
+            return ce_run_sh3(move(cmd), zekc_bin, mod_root, entry_rel, tool_dir, std_root)
+        }
+    }
     let cmd_f := bytes("d=$(mktemp -d);trap 'rm -rf \"$d\"' EXIT;ZEK_CMD=flatten ZEK_SELF=\"$1\" ZEK_MODULE_ROOT=\"$2\" ZEK_ENTRY=\"$3\" ZEK_OUT=\"$d/f.zek\" \"$1\" </dev/null >/dev/null");
     return ce_run_sh3(move(cmd_f), zekc_bin, mod_root, entry_rel, remp, remp)
 }
@@ -364,7 +399,10 @@ fn ce_example_name(idx: i32) -> own_buffer_i32 {
     if idx == 2 { let b := bytes("async_and_send_sync"); return move(b) }
     if idx == 3 { let b := bytes("wasm32_module"); return move(b) }
     if idx == 4 { let b := bytes("c_ffi_interop"); return move(b) }
-    let b := bytes("prod_kv_server");
+    if idx == 5 { let b := bytes("prod_kv_server"); return move(b) }
+    if idx == 6 { let b := bytes("baremetal_mcu_blinky"); return move(b) }
+    if idx == 7 { let b := bytes("dsp_simd_filter"); return move(b) }
+    let b := bytes("edge_rt_controller");
     return move(b)
 }
 
@@ -402,6 +440,13 @@ fn ce_verify_one(idx: i32, root: ref_buffer_i32, zekc_bin: ref_buffer_i32, tool_
         let rp_c := borrow(p_c);
         if fs_exists(rp_c) != 1 { return 1 }
     }
+    if idx == 6 {
+        let r_ld := bytes("linker.ld");
+        let rr_ld := borrow(r_ld);
+        let p_ld := ce_join_path(rpdir, rr_ld);
+        let rp_ld := borrow(p_ld);
+        if fs_exists(rp_ld) != 1 { return 1 }
+    }
 
     if ce_check_dir_rec(rpdir, 0) != 0 { return 1 }
 
@@ -411,6 +456,8 @@ fn ce_verify_one(idx: i32, root: ref_buffer_i32, zekc_bin: ref_buffer_i32, tool_
         if idx == 3 { mode = 1; }
         if idx == 4 { mode = 2; }
         if idx == 5 { mode = 3; }
+        if idx == 6 { mode = 5; }
+        if idx == 7 || idx == 8 { mode = 6; }
         if ce_compile_check(zekc_bin, rpdir, rr_main, mode, tool_dir, std_root) != 0 { return 1 }
     }
     return 0
@@ -440,7 +487,7 @@ fn main() -> i32 {
 
     mut passed := 0;
     mut idx := 0;
-    while idx < 6 {
+    while idx < 9 {
         let name := ce_example_name(idx);
         let nlen := buffer_len(name);
         let rname := borrow(name);
@@ -463,10 +510,10 @@ fn main() -> i32 {
     let s0 := bytes("Tong ket: ");
     let _a := ce_emit_lit(move(s0));
     let _b := ce_emit_i32(passed);
-    let s1 := bytes("/6 vi du dat\n");
+    let s1 := bytes("/9 vi du dat\n");
     let _c := ce_emit_lit(move(s1));
 
-    if passed == 6 {
+    if passed == 9 {
         let _ex0 := host_exit(0);
         return 0
     }

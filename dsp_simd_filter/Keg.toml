@@ -1,0 +1,8 @@
+# Dự án mẫu xử lý tín hiệu số (DSP) & vector hóa SIMD 0-heap (#[no_alloc])
+
+[package]
+name = "dsp_simd_filter"
+version = "0.1.0"
+entry = "src/main.zek"
+
+[dependencies]
